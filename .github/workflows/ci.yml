@@ -33,31 +33,48 @@ jobs:
 
   firmware:
     runs-on: ubuntu-latest
-    container: espressif/idf:v5.5.5
+    # The build runs in espressif/idf:v5.5.5 (5 GB compressed), started by `docker run` rather than `container:`:
+    # GitHub pulls a job container before any step, and on current ubuntu-latest runners that pull ran out of disk
+    # ("No space left on device" while initialising the container). Freeing the runner's preinstalled SDKs first
+    # makes room; the image, and with it the firmware, stay the same.
+    env:
+      IDF_IMAGE: espressif/idf:v5.5.5
     steps:
+      - name: Free disk space for the ESP-IDF image
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
+                      /usr/local/share/boost /usr/share/swift
+          sudo docker image prune --all --force > /dev/null
+          df -h /
       - uses: actions/checkout@v4
-      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Pull the ESP-IDF image
+        run: docker pull --quiet "$IDF_IMAGE"
       - name: Build the receiver and the transmitter image
         run: |
-          . "$IDF_PATH/export.sh"
-          make -C firmware images ESPTOOL="python -m esptool"
-          sha256sum firmware/build-rx/iq-source.bin firmware/build-tx/iq-source.bin firmware/build-154/iq-source.bin | tee SHA256SUMS
-          # both images must also boot from flash: a flash-mapped data segment with the app descriptor first, and a code segment
-          for d in rx tx; do
-            xtensa-esp32s3-elf-objdump -h firmware/build-$d/iq-source.elf > sections-$d.txt
-            grep -qE "\.flash\.rodata .* 3c000020 " sections-$d.txt && grep -qE "\.flash\.text .* 42000020 " sections-$d.txt
-          done
+          docker run --rm -v "$PWD:/work" -w /work "$IDF_IMAGE" bash -euc '
+            git config --global --add safe.directory /work
+            . "$IDF_PATH/export.sh" > /dev/null
+            make -C firmware images ESPTOOL="python -m esptool"
+            sha256sum firmware/build-rx/iq-source.bin firmware/build-tx/iq-source.bin firmware/build-154/iq-source.bin | tee SHA256SUMS
+            # both images must also boot from flash: a flash-mapped data segment with the app descriptor first, and a code segment
+            for d in rx tx; do
+              xtensa-esp32s3-elf-objdump -h firmware/build-$d/iq-source.elf > sections-$d.txt
+              grep -qE "\.flash\.rodata .* 3c000020 " sections-$d.txt && grep -qE "\.flash\.text .* 42000020 " sections-$d.txt
+            done'
       - name: The receiver and sniffer images have no transmit code, the transmitter image has
         run: |
-          . "$IDF_PATH/export.sh"
-          for d in rx 154; do
-            if xtensa-esp32s3-elf-nm firmware/build-$d/iq-source.elf | grep -qE "radio_tx_|tx_lane"; then echo "the $d image contains transmit code"; exit 1; fi
-          done
-          xtensa-esp32s3-elf-nm firmware/build-tx/iq-source.elf | grep -q radio_tx_run
+          docker run --rm -v "$PWD:/work" -w /work "$IDF_IMAGE" bash -euc '
+            . "$IDF_PATH/export.sh" > /dev/null
+            for d in rx 154; do
+              if xtensa-esp32s3-elf-nm firmware/build-$d/iq-source.elf | grep -qE "radio_tx_|tx_lane"; then echo "the $d image contains transmit code"; exit 1; fi
+            done
+            xtensa-esp32s3-elf-nm firmware/build-tx/iq-source.elf | grep -q radio_tx_run'
       - name: Memory budget (the transmit code must keep fitting beside the decimator)
         run: |
-          . "$IDF_PATH/export.sh"
-          for d in rx tx; do xtensa-esp32s3-elf-size -A firmware/build-$d/iq-source.elf | grep -E "^\.(text|core1_text|data|bss|stacks) " | tee size-$d.txt; done
+          docker run --rm -v "$PWD:/work" -w /work "$IDF_IMAGE" bash -euc '
+            . "$IDF_PATH/export.sh" > /dev/null
+            for d in rx tx; do xtensa-esp32s3-elf-size -A firmware/build-$d/iq-source.elf | grep -E "^\.(text|core1_text|data|bss|stacks) " | tee size-$d.txt; done'
           # .text must stay below the transmit kernel at 0x4038F000 (61440 bytes from 0x40380000), .data below 8192
           awk '$1==".text" && $2 > 61000 {exit 1}' size-tx.txt
           awk '$1==".data" && $2 > 8000 {exit 1}' size-tx.txt
