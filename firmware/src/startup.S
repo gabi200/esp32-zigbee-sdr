@@ -42,7 +42,23 @@ core0_start:
     s32i a4, a2, 0
     addi a2, a2, 4
     j 1b
-2:  call8 app_main
+2:
+    /* Paint both stacks (core 0's below its first frame, all of core 1's), so CTL_INFO 4/5 can report their
+     * high-water marks: the deepest word that no longer holds the pattern. */
+    movi a2, _stacks_start
+    movi a3, core0_stack_top - 64
+    movi a4, 0x4B415453 /* "STAK", STACK_PAINT in main.c */
+3:  bgeu a2, a3, 4f
+    s32i a4, a2, 0
+    addi a2, a2, 4
+    j 3b
+4:  movi a2, core0_stack_top
+    movi a3, core1_stack_top
+5:  bgeu a2, a3, 6f
+    s32i a4, a2, 0
+    addi a2, a2, 4
+    j 5b
+6:  call8 app_main
     j fatal_error
     .size core0_start, . - core0_start
 

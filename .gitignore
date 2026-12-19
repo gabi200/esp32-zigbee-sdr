@@ -9,4 +9,6 @@ __pycache__/
 /local/
 *.cf32
 *.cs8
+*.pcap
+*.pcapng
 src/espdr/images/

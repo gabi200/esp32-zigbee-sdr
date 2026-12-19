@@ -46,6 +46,7 @@ SECTIONS {
     } > work
 
     .stacks (NOLOAD) : ALIGN(16) {
+        _stacks_start = .;
         . += 0x4000;
         core0_stack_top = .;
         . += 0x2000;

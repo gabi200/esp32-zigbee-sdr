@@ -18,6 +18,9 @@
 #ifdef ESPDR_NARROWBAND
 #include "narrowband.h"
 #include "stream.h"
+#ifdef ESPDR_SNIFF154
+#include "sniff154_link.h"
+#endif
 #ifdef ESPDR_TX
 #include "transmit.h"
 #endif
@@ -167,6 +170,18 @@ static void reply(uint8_t op, uint8_t status, uint16_t sequence, uint32_t value)
     serial_write(response, sizeof(response));
 }
 
+/* Stack high-water marks: startup.S fills both stacks with this word. */
+#define STACK_PAINT 0x4B415453u
+extern uint32_t _stacks_start[], core0_stack_top[], core1_stack_top[];
+
+static uint32_t stack_used(const uint32_t *bottom, const uint32_t *top)
+{
+    const uint32_t *p = bottom;
+    while (p < top && *p == STACK_PAINT)
+        p++;
+    return (uint32_t)(top - p) * 4u;
+}
+
 static uint32_t info(unsigned what)
 {
     switch (what) {
@@ -181,7 +196,12 @@ static uint32_t info(unsigned what)
 #ifdef ESPDR_TX
                | CTL_BUILD_TX
 #endif
+#ifdef ESPDR_SNIFF154
+               | CTL_BUILD_SNIFF154
+#endif
             ;
+    case 4: return stack_used(_stacks_start, core0_stack_top);
+    case 5: return stack_used(core0_stack_top, core1_stack_top);
     default: return 0;
     }
 }
@@ -195,7 +215,7 @@ static uint8_t execute(uint8_t op, uint32_t arg, uint32_t *value)
 {
     switch (op) {
     case CTL_INFO:
-        if (arg > 3)
+        if (arg > 5)
             return CTL_BAD_ARGUMENT;
         *value = info(arg);
         return CTL_OK;
@@ -203,6 +223,12 @@ static uint8_t execute(uint8_t op, uint32_t arg, uint32_t *value)
         set_outputs(false);
         return CTL_OK;
     case CTL_STATUS:
+#ifdef ESPDR_SNIFF154
+        if (arg >= SN_STAT_CANDIDATES && arg < SN_STAT_COUNT) {
+            *value = stream_stat(arg);
+            return CTL_OK;
+        }
+#endif
 #ifdef ESPDR_NARROWBAND
         if (arg >= ESP_STAT_COUNT && arg < NB_STAT_COUNT) {
             *value = stream_stat(arg);
@@ -231,7 +257,17 @@ static uint8_t execute(uint8_t op, uint32_t arg, uint32_t *value)
 #endif
         *value = capture_run(arg);
         return *value ? CTL_RUN_FAILED : CTL_OK;
-#ifdef ESPDR_NARROWBAND
+#ifdef ESPDR_SNIFF154
+    case SN_SET_CHANNEL:
+    case SN_SET_SHIFT:
+    case SN_SET_THRESH:
+        return stream_set(op, arg, value);
+    case SN_DSPBENCH:
+        if ((arg & 15) > 15 || (arg & ~(0xFu | SN_BENCH_CORE1)))
+            return CTL_BAD_ARGUMENT;
+        *value = sniff_bench(arg);
+        return CTL_OK;
+#elif defined(ESPDR_NARROWBAND)
     case NB_SET_DECIM:
     case NB_SET_FORMAT:
     case NB_SET_OUTSHIFT:

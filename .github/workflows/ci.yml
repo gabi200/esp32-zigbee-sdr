@@ -20,12 +20,16 @@ jobs:
         run: python -m pytest -q tests
       - name: The on-chip decimator is bit-exact against an integer model
         run: python firmware/tools/dsp_selftest.py
+      - name: The 802.15.4 sniffer C code is bit-exact against its reference model
+        run: python firmware/tools/sniff154_selftest.py
       - name: Command line self-tests
         run: |
           espdr-rx --selftest
           espdr-tx --selftest
+          espdr-154 --selftest
           espdr-rx -h > /dev/null
           espdr-tx -h > /dev/null
+          espdr-154 -h > /dev/null
 
   firmware:
     runs-on: ubuntu-latest
@@ -37,16 +41,18 @@ jobs:
         run: |
           . "$IDF_PATH/export.sh"
           make -C firmware images ESPTOOL="python -m esptool"
-          sha256sum firmware/build-rx/iq-source.bin firmware/build-tx/iq-source.bin | tee SHA256SUMS
+          sha256sum firmware/build-rx/iq-source.bin firmware/build-tx/iq-source.bin firmware/build-154/iq-source.bin | tee SHA256SUMS
           # both images must also boot from flash: a flash-mapped data segment with the app descriptor first, and a code segment
           for d in rx tx; do
             xtensa-esp32s3-elf-objdump -h firmware/build-$d/iq-source.elf > sections-$d.txt
             grep -qE "\.flash\.rodata .* 3c000020 " sections-$d.txt && grep -qE "\.flash\.text .* 42000020 " sections-$d.txt
           done
-      - name: The receiver image has no transmit code, the transmitter image has
+      - name: The receiver and sniffer images have no transmit code, the transmitter image has
         run: |
           . "$IDF_PATH/export.sh"
-          if xtensa-esp32s3-elf-nm firmware/build-rx/iq-source.elf | grep -q "radio_tx_"; then echo "the receiver image contains transmit code"; exit 1; fi
+          for d in rx 154; do
+            if xtensa-esp32s3-elf-nm firmware/build-$d/iq-source.elf | grep -qE "radio_tx_|tx_lane"; then echo "the $d image contains transmit code"; exit 1; fi
+          done
           xtensa-esp32s3-elf-nm firmware/build-tx/iq-source.elf | grep -q radio_tx_run
       - name: Memory budget (the transmit code must keep fitting beside the decimator)
         run: |
@@ -61,6 +67,7 @@ jobs:
           path: |
             firmware/build-rx/iq-source.bin
             firmware/build-tx/iq-source.bin
+            firmware/build-154/iq-source.bin
             SHA256SUMS
 
   package:
@@ -80,6 +87,7 @@ jobs:
           mkdir -p src/espdr/images
           cp images/firmware/build-rx/iq-source.bin src/espdr/images/rx.bin
           cp images/firmware/build-tx/iq-source.bin src/espdr/images/tx.bin
+          cp images/firmware/build-154/iq-source.bin src/espdr/images/154.bin
           cp firmware/flash/bootloader.bin firmware/flash/partition-table.bin src/espdr/images/
           pip install build
           python -m build --wheel
@@ -89,11 +97,13 @@ jobs:
           /tmp/clean/bin/pip install dist/*.whl
           /tmp/clean/bin/espdr-rx -h > /dev/null
           /tmp/clean/bin/espdr-tx -h > /dev/null
+          /tmp/clean/bin/espdr-154 -h > /dev/null
           /tmp/clean/bin/espdr-rx --selftest
           /tmp/clean/bin/espdr-tx --selftest
+          /tmp/clean/bin/espdr-154 --selftest
           /tmp/clean/bin/python - <<'PY'
           from espdr import board
-          for kind in ("rx", "tx"):
+          for kind in ("rx", "tx", "154"):
               print(kind, board.image_path(kind))
           PY
       - name: The install script works (clean prefix, no sudo) and the commands run without activating the venv

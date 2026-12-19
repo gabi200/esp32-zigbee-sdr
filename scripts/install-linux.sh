@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installs esp32-sdr-trx (the commands espdr-rx and espdr-tx) for your user on Linux, in a virtual environment of its own.
+# Installs esp32-sdr-trx (the commands espdr-rx, espdr-tx and espdr-154) for your user on Linux, in a virtual environment of its own.
 #
 #   chmod +x install-linux.sh            # a download from a browser has no execute right yet
 #   ./install-linux.sh esp32_sdr_trx-1.0.0-py3-none-any.whl
@@ -32,8 +32,8 @@ done
 say() { printf '\n== %s\n' "$*"; }
 
 if [ "$uninstall" = 1 ]; then
-  say "removing $BIN/espdr-rx, $BIN/espdr-tx and $VENV"
-  rm -f "$BIN/espdr-rx" "$BIN/espdr-tx"
+  say "removing $BIN/espdr-rx, $BIN/espdr-tx, $BIN/espdr-154 and $VENV"
+  rm -f "$BIN/espdr-rx" "$BIN/espdr-tx" "$BIN/espdr-154"
   rm -rf "$VENV"
   [ -e "$RULE_DST" ] && echo "the udev rule $RULE_DST stays; remove it with: sudo rm $RULE_DST && sudo udevadm control --reload"
   echo "done"; exit 0
@@ -71,7 +71,7 @@ fi
 
 say "commands in $BIN"
 mkdir -p "$BIN"
-for c in espdr-rx espdr-tx; do
+for c in espdr-rx espdr-tx espdr-154; do
   ln -sf "$VENV/bin/$c" "$BIN/$c"     # the scripts in the venv are executable already; the link makes them available without activating it
 done
 case ":$PATH:" in

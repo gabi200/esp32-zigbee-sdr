@@ -22,6 +22,19 @@ void stream_unit(uint32_t sequence, const uint32_t *cur, const uint32_t *prev, u
 void stream_unit_core1(uint32_t sequence, const uint32_t *cur, const uint32_t *prev, unsigned first,
                        unsigned count, uint32_t start, uint32_t out_start);
 
+#ifdef ESPDR_SNIFF154
+/* The 802.15.4 sniffer's unit: lane stage, then (in sequence order) the decoder and its records. `slip` pairs at the
+ * start repeat the previous unit's end; `start` is the pair index of the first pair after them. */
+void sniff_unit(uint32_t sequence, const uint32_t *cur, const uint32_t *prev, unsigned first, unsigned count,
+                uint32_t start, unsigned slip);
+void sniff_unit_core1(uint32_t sequence, const uint32_t *cur, const uint32_t *prev, unsigned first, unsigned count,
+                      uint32_t start, unsigned slip);
+void sniff_begin(void);
+uint32_t sniff_stat(unsigned index);
+unsigned sniff_set(unsigned op, uint32_t value, uint32_t *effective);
+uint32_t sniff_bench(uint32_t arg); /* SN_DSPBENCH */
+#endif
+
 /* Moves queued bytes to the USB endpoint; cheap and non-blocking. Core 0 only. */
 void stream_pump(void);
 

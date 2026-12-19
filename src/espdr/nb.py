@@ -77,6 +77,10 @@ class Link:
         self.buf = bytearray()
         self.seq = 0
 
+    def close(self):
+        """Closes the port without resetting the chip: see close_port()."""
+        close_port(self.ser)
+
     # -- raw input
     def _fill(self, want, timeout):
         end = time.monotonic() + timeout
@@ -298,15 +302,30 @@ def find_port():
     return found[0]
 
 
+def close_port(ser):
+    """Closes a native USB port without resetting the chip. On that port DTR=0 with RTS=1 resets the chip into the ROM
+    loader. Linux drops both lines at once on close, but Windows drops DTR first, which kills the firmware: clear RTS
+    first, then DTR, then close."""
+    try:
+        if ser.is_open:
+            ser.rts = False
+            ser.dtr = False
+            ser.close()
+    except Exception:
+        pass
+
+
 def open_link(port):
+    import atexit
     import serial
     if port == "auto":
         port = find_port()
-    # Leave DTR/RTS alone. On the native USB Serial/JTAG port, DTR=0 with RTS=1 resets the chip
-    # into the ROM loader, so clearing the lines one after the other (DTR first) kills the
-    # firmware. The kernel and pyserial both open with both asserted, which is harmless; closing
-    # drops both at once.
-    return Link(serial.Serial(port, 115200, timeout=0.05))
+    # Do not change DTR/RTS while the port is open: on the native USB Serial/JTAG port, DTR=0 with RTS=1 resets the
+    # chip into the ROM loader. pyserial opens with both asserted, which is harmless; close_port() releases them in
+    # a safe order, also when the program exits without closing.
+    ser = serial.Serial(port, 115200, timeout=0.05)
+    atexit.register(close_port, ser)
+    return Link(ser)
 
 
 def check_firmware(link):

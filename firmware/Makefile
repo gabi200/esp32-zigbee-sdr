@@ -12,7 +12,14 @@ ESPTOOL ?= esptool.py
 NARROWBAND ?= 1
 # TX=1 adds the experimental transmitter (protocol/transmit.h). It is a separate image: the receiver image contains no transmit code.
 TX ?= 0
-ifeq ($(TX),1)
+# SNIFF154=1 builds the IEEE 802.15.4 sniffer (protocol/sniff154_link.h): the narrowband receiver's radio and USB stream,
+# with the decimator replaced by the sniffer. A separate image, without transmit code.
+SNIFF154 ?= 0
+ifeq ($(SNIFF154),1)
+override NARROWBAND := 1
+override TX := 0
+BUILD ?= build-154
+else ifeq ($(TX),1)
 BUILD ?= build-tx
 else ifeq ($(NARROWBAND),1)
 BUILD ?= build-rx
@@ -61,6 +68,9 @@ NB_FLAGS := -DESPDR_NARROWBAND=1
 ifeq ($(TX),1)
 NB_FLAGS += -DESPDR_TX=1
 endif
+ifeq ($(SNIFF154),1)
+NB_FLAGS += -DESPDR_SNIFF154=1
+endif
 ifeq ($(PROFILE),1)
 NB_FLAGS += -DPROFILE=1 # per-section cycle counters in dsp_unit(), read with `espdr_nb.py dspbench --profile`
 endif
@@ -81,11 +91,23 @@ SDK_CFLAGS := $(COMMON_FLAGS) -Os -std=gnu17 -freorder-blocks -fstrict-volatile-
 ASFLAGS := -g -mlongcalls -mtext-section-literals -I$(PROTOCOL) -Isrc
 
 APP_SOURCES := main.c platform.c radio.c capture.c libc.c
+# The transmit kernels sit at fixed addresses at the top of each core's bank. The sniffer, which can never transmit,
+# leaves them out and uses that room.
+ifeq ($(SNIFF154),1)
+TX_KERNELS :=
+else
+TX_KERNELS := $(BUILD)/transmit_lane0.o $(BUILD)/transmit_lane1.o
+endif
 ifeq ($(NARROWBAND),1)
 # The decimator is built twice: core 1 runs its own copy from its own
 # instruction bank, so the cores never contend for instruction fetches.
+ifeq ($(SNIFF154),1)
+APP_SOURCES += sniff154.c sniff_bench.c stream.c app_desc.c
+NB_OBJECTS := $(BUILD)/sniff154_core1.o
+else
 APP_SOURCES += dsp.c stream.c app_desc.c
 NB_OBJECTS := $(BUILD)/dsp_core1.o
+endif
 endif
 SDK_SOURCES := \
 	$(IDF)/esp_hw_support/port/esp32s3/rtc_clk.c \
@@ -98,16 +120,23 @@ SDK_SOURCES := \
 OBJECTS := \
 	$(addprefix $(BUILD)/,$(APP_SOURCES:.c=.o)) \
 	$(addprefix $(BUILD)/sdk/,$(notdir $(SDK_SOURCES:.c=.o))) \
-	$(BUILD)/startup.o $(BUILD)/vectors.o $(BUILD)/transmit_lane0.o $(BUILD)/transmit_lane1.o \
-	$(NB_OBJECTS)
+	$(BUILD)/startup.o $(BUILD)/vectors.o $(TX_KERNELS) $(NB_OBJECTS)
 
 # The narrowband image can also boot from flash. The ROM loader refuses to load segments into the first 32 KB
 # of instruction RAM (0x40370000-0x40377FFF, which it keeps for the flash cache), where the FPGA firmware keeps its
 # exception vectors. The narrowband link moves them into core 1's bank; the default link is unchanged.
 ifeq ($(NARROWBAND),1)
 MEMORY_LD := $(BUILD)/memory.ld
-$(BUILD)/memory.ld: memory.ld | $(BUILD)
-	sed -E -e 's/^(    vectors \(RX\)  : ORIGIN = )0x40374000, LENGTH = 0x4000/\10x4037C000, LENGTH = 0x1000/' \
+ifeq ($(SNIFF154),1)
+# The sniffer needs the room: 4 KB and 3 KB of stack, of which a 120 s live run used 1616 and 1472 bytes (CTL_INFO 4/5).
+# It has no transmit kernels, and its rarely run code (.cold_text: the plain C paths of the on-chip comparison) goes
+# into the instruction RAM after the exception vectors, 0x4037D000..0x4037FFFF, which this link leaves free.
+STACK_SED := -e 's/^        \. \+= 0x4000;/        . += 0x1000;/' -e 's/^        \. \+= 0x2000;/        . += 0xC00;/' \
+	-e '/tx_lane/d' -e '/transmit kernel/d' \
+	-e '/^    \.core1_text : /a\    .cold_text 0x4037D000 : { *(.cold_text .cold_text.*) } > core1'
+endif
+$(BUILD)/memory.ld: memory.ld Makefile | $(BUILD)
+	sed -E $(STACK_SED) -e 's/^(    vectors \(RX\)  : ORIGIN = )0x40374000, LENGTH = 0x4000/\10x4037C000, LENGTH = 0x1000/' \
 		-e '/^MEMORY \{/a\    drom    (R)   : ORIGIN = 0x3C000020, LENGTH = 0x1000\n    irom    (RX)  : ORIGIN = 0x42000020, LENGTH = 0x1000' \
 		-e '/^SECTIONS \{/a\    .flash.rodata : { KEEP(*(.rodata.app_desc)) } > drom\n    .flash.text : { KEEP(*(.flash.text)) } > irom' $< > $@
 else
@@ -129,6 +158,9 @@ $(BUILD)/%.o: src/%.c $(wildcard src/*.h) $(wildcard $(PROTOCOL)/*.h) sdkconfig.
 
 $(BUILD)/dsp_core1.o: src/dsp.c src/dsp.h src/dsp_taps.h | $(BUILD)
 	$(CC) $(APP_CFLAGS) -DDSP_TAPS_EXTERN -DDSP_FUNC=dsp_unit_core1 '-DDSP_ATTR=__attribute__((section(".core1_text")))' -c $< -o $@
+
+$(BUILD)/sniff154_core1.o: src/sniff154.c src/sniff154.h src/sniff154_tables.h | $(BUILD)
+	$(CC) $(APP_CFLAGS) -DSN_CORE1 -c $< -o $@
 
 $(BUILD)/sdk/%.o: | $(BUILD)/sdk
 	$(CC) $(SDK_CFLAGS) -c $(filter %/$*.c,$(SDK_SOURCES)) -o $@
@@ -169,7 +201,8 @@ $(BUILD) $(BUILD)/sdk:
 clean:
 	rm -rf $(BUILD)
 
-# Both images in one go: the receiver (build-rx) and the one with the transmitter (build-tx). Used by CI and scripts/stage-images.sh.
+# All images in one go: the receiver (build-rx), the one with the transmitter (build-tx) and the 802.15.4 sniffer (build-154). Used by CI and scripts/stage-images.sh.
 images:
 	$(MAKE) TX=0 NARROWBAND=1 BUILD=build-rx
 	$(MAKE) TX=1 NARROWBAND=1 BUILD=build-tx
+	$(MAKE) SNIFF154=1 BUILD=build-154

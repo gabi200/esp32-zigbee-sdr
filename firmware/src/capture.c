@@ -404,7 +404,13 @@ ALWAYS_INLINE void lane_loop(const unsigned lane, void (*const transmit)(tx_desc
             fail(ESP_FAIL_LENGTH, lane, count);
             break;
         }
-#ifdef ESPDR_NARROWBAND
+#ifdef ESPDR_SNIFF154
+        /* The sniffer skips the slipped pairs (they repeat the previous unit's end), so its pair index stays exact. */
+        unsigned slip = (ring.start[b] - first) & RING_MASK;
+        uint32_t pair_start = ring.pair_start[b];
+        if (!last)
+            ring.pair_start[next] = pair_start + (count - slip);
+#elif defined(ESPDR_NARROWBAND)
         uint32_t pair_start = ring.pair_start[b], out_start = ring.out_start[b];
         if (!last) {
             ring.pair_start[next] = dsp_advance(pair_start, count);
@@ -417,7 +423,9 @@ ALWAYS_INLINE void lane_loop(const unsigned lane, void (*const transmit)(tx_desc
             ring.valid[next] = 1;
         }
 
-#ifdef ESPDR_NARROWBAND
+#ifdef ESPDR_SNIFF154
+        (lane == 0 ? sniff_unit : sniff_unit_core1)(sequence, bank(b), bank((b + 3) & 3), first, count, pair_start, slip);
+#elif defined(ESPDR_NARROWBAND)
         (lane == 0 ? stream_unit : stream_unit_core1)(sequence, bank(b), bank((b + 3) & 3), first, count, pair_start,
                                                       out_start);
 #else

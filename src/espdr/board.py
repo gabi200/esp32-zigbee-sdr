@@ -19,8 +19,9 @@ BRIDGES = {(0x1A86, 0x55D3), (0x1A86, 0x7523), (0x1A86, 0x55D4), (0x10C4, 0xEA60
            (0x0403, 0x6014)}
 NATIVE = (0x303A, 0x1001)
 
-CTL_BUILD_NARROWBAND, CTL_BUILD_TX = 1, 2   # CTL_INFO argument 3 (firmware/protocol/control.h)
-RX, TX = "rx", "tx"
+CTL_BUILD_NARROWBAND, CTL_BUILD_TX, CTL_BUILD_SNIFF154 = 1, 2, 4   # CTL_INFO argument 3 (firmware/protocol/control.h)
+RX, TX, SN154 = "rx", "tx", "154"
+NAMES = {RX: "receiver", TX: "transmitter", SN154: "802.15.4 sniffer"}
 
 
 class BoardError(Exception):
@@ -77,13 +78,15 @@ def probe(port, timeout=1.5):
         return None
     finally:
         try:
-            link.ser.close()
+            link.close()
         except Exception:
             pass
 
 
 def kind_of(flags):
-    return None if flags is None else TX if flags & CTL_BUILD_TX else RX
+    if flags is None:
+        return None
+    return TX if flags & CTL_BUILD_TX else SN154 if flags & CTL_BUILD_SNIFF154 else RX
 
 
 def image_path(kind, override=None):
@@ -99,7 +102,8 @@ def image_path(kind, override=None):
         if p.exists():
             return p
     raise BoardError(f"no {kind} firmware image found (looked in {', '.join(str(c.parent) for c in candidates)}); "
-                     f"install a release of esp32-sdr-trx, or build one with `make -C firmware{' TX=1' if kind == TX else ''}`")
+                     f"install a release of esp32-sdr-trx, or build one with "
+                     f"`make -C firmware{' TX=1' if kind == TX else ' SNIFF154=1 BUILD=build-154' if kind == SN154 else ''}`")
 
 
 VERBOSE = False     # set by the command lines' -v: show esptool's own output
@@ -147,7 +151,7 @@ def load_ram(kind, bridge=None, native=False, image=None, log=print):
                              "second USB-C port) as well, or put a board with only the native port in download mode (hold BOOT, "
                              "tap RESET) and use --native.")
         before = "default-reset"
-    log(f"loading the {'transmitter' if kind == TX else 'receiver'} firmware into RAM through {port} (about 8 s) ...")
+    log(f"loading the {NAMES[kind]} firmware into RAM through {port} (about 8 s) ...")
     _esptool(["--port", port, "--before", before, "--after", "no-reset", "--no-stub", "load-ram", str(path)], "loading the image")
     native_port = _wait_native()
     if not native_port:
@@ -201,7 +205,7 @@ def reset(bridge=None):
 
 
 def ensure(kind, port=None, bridge=None, load="auto", native=False, image=None, log=print):
-    """Makes sure that the firmware of `kind` (RX or TX) runs on the board and returns the native port's name.
+    """Makes sure that the firmware of `kind` (RX, TX or SN154) runs on the board and returns the native port's name.
 
     load: "auto" loads when another firmware (or none) answers, "never" only checks, "always" loads in any case."""
     found = find_native(port)
@@ -212,11 +216,11 @@ def ensure(kind, port=None, bridge=None, load="auto", native=False, image=None, 
             return found
     if load == "never":
         what = "no native USB port (303a:1001) found" if not found else (
-            f"the {'transmitter' if state == TX else 'receiver'} firmware is running, not the {'transmitter' if kind == TX else 'receiver'}"
+            f"the {NAMES[state]} firmware is running, not the {NAMES[kind]}"
             if state else f"{found} does not answer as an espdr firmware")
         raise BoardError(f"{what}; run without --no-load to load the right firmware")
     if state and state != kind:
-        log(f"the {'transmitter' if state == TX else 'receiver'} firmware is running; replacing it")
+        log(f"the {NAMES[state]} firmware is running; replacing it")
     new = load_ram(kind, bridge=bridge, native=native, image=image, log=log)
     flags = probe(new, timeout=3.0)
     if kind_of(flags) != kind:

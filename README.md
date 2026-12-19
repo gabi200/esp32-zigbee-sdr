@@ -1,4 +1,25 @@
-# esp32-sdr-trx: a software-defined transceiver from one ESP32-S3 board
+# esp32-sdr-trx: a Zigbee / Thread receiver from one ESP32-S3, used as an SDR
+
+An ESP32-S3 has a Wi-Fi radio and no 802.15.4 radio. This project reads the Wi-Fi radio's raw I/Q samples and turns the chip into a
+**software-defined receiver for IEEE 802.15.4**, the radio layer of **Zigbee** and **Thread**: the O-QPSK demodulator, preamble detector
+and frame decoder run in software on the chip's two cores and SIMD unit, and every decoded frame goes over USB into a pcap or straight
+into **Wireshark**. One dev board and a USB cable; no 802.15.4 chip, no FPGA.
+
+```sh
+python -m pip install -e .
+make -C firmware SNIFF154=1 BUILD=build-154        # ESP-IDF v5.5.5
+espdr-154 -c 20 --tap -w - | wireshark -k -i -     # channel 20, live
+```
+
+On a home Zigbee network (Home Assistant, ZHA) it received every data frame of 90 s with a good checksum, and Wireshark decodes the
+capture as Zigbee (and decrypts it with your network key). Receive only; Thread uses the same radio layer but has not been tested on a
+Thread network yet. **[The Zigbee/Thread guide](docs/zigbee.md)** has the details, the limits and the measurements.
+
+The same board is also a general receiver and an experimental transmitter, below. This repository builds on
+[jochenhammes/esp32-sdr-trx](https://github.com/jochenhammes/esp32-sdr-trx) (0BSD), which found the I/Q stream; the 802.15.4 receiver is
+the addition here.
+
+## The SDR underneath: a software-defined transceiver from one ESP32-S3 board
 
 ![SDR++ receiving the ESP32-S3's own single-sideband voice transmission, recorded with a HackRF](docs/images/esp32-SSB-transmit.png)
 
@@ -87,6 +108,8 @@ To get a model for your board, run `scripts/drift/ab_series.py`, `ab_analyse.py`
 
 | | |
 |---|---|
+| [Zigbee/Thread receiver](docs/zigbee.md) | `espdr-154`: install, channels, Wireshark, decrypting Zigbee, limits, how it fits on the chip |
+| [802.15.4 design notes](docs/research/PLAN-154-SNIFFER.md) | the receiver's design, the reference model, milestones and every measurement |
 | [Installation](docs/install.md) | step by step: venv, execute rights, `pipx`, the udev rule, removal |
 | [Receiver guide](docs/receiver.md) | requirements, first run, SDR++, GNU Radio, gain, frequency accuracy, limits, troubleshooting |
 | [Transmitter guide](docs/transmitter.md) | **licence and safety**, modes, power, tuning your receiver, sources, measured performance, limits |
