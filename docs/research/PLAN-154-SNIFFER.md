@@ -385,6 +385,75 @@ whose parent's acks are received: a weak device, a question of sensitivity, not 
 Open: the M3 and M4 measurements (reference sniffer, range sweep, channel 18 and its spur, a Thread network); the status record's noise
 field reports the quietest block of the last unit only.
 
+## M5 model study (2026-12-20, floating point)
+
+Code: [`scripts/sniff154/v2_float.py`](../../scripts/sniff154/v2_float.py). Detection, confirmation and the preamble/SFD state machine stay
+version 1; from the SFD's first symbol on, symbols are decided coherently on `z`.
+
+**Where version 1 loses frames** (20-byte PSDU, 100 trials each): preamble confirmed / SFD found / frame received at 3 dB 98 / 94 / 84 %,
+at 2 dB 84 / 75 / 42 %, at 1 dB 53 / 41 / 7 %. Both halves cost: the symbol decisions after the SFD, and detection below about 2 dB.
+
+**Carrier acquisition.** The first attempts failed in instructive ways:
+
+* Fine estimate (lag one symbol, ±31 kHz) on top of the angle of `P` after `CONFIRM` symbols: worse than version 1 at 3 to 4 dB. `P` from
+  two symbols is off by more than 31 kHz in about 10 % of frames, the fine step then wraps by 62.5 kHz.
+* The same with `P` accumulated over every preamble zero until the SFD: median error 200 to 400 Hz, still about 10 % wrapped.
+* Adopted: every preamble zero leaves **8 partial correlations** with symbol 0's waveform, one per 2 µs (8 samples), not derotated
+  (±150 kHz turns at most 108° in 2 µs, a magnitude loss below 1.4 dB on each partial). At the SFD: lag 8 between partials (unambiguous to
+  ±250 kHz), lag 16 between quarter-symbol sums after derotation, lag 64 between whole symbols. The 10 % of wraps are gone: median
+  |error| 140 Hz at 4 dB, 380 Hz at 1 dB, 90th percentile 1.1 kHz at 1 dB; a few outliers above 10 kHz remain (about 1 % of the
+  acquisitions, not separated from acquisitions on something other than the frame). Storage: 8 complex sums per zero, at most 12 zeros, under 1 KB,
+  and no stored samples.
+* Phase: the angle of the derotated preamble correlations; then a second-order decision-directed loop (gains 0.25 and 0.05 per symbol).
+  Timing tracking as in version 1, on the coherent metric.
+
+**Waveforms.** The 16 symbol waveforms at 2 samples per chip are taken from the symbol alone (the previous symbol's last Q chip reaches
+one chip into the window and is left out): then symbols 8 to 15 are exactly the conjugates of 0 to 7, so 4 real partial sums per waveform
+(`Σ zr·rr`, `Σ zi·ri`, `Σ zi·rr`, `Σ zr·ri`) give both. The waveform values are 0, ±sin 45° and ±1 on each component. Leaving the chip out
+made no difference in 60 trials at 2, 3 and 10 dB.
+
+**Result** (PER, CFO ±150 kHz, ±50 ppm; v2t12: detection threshold 12 instead of 16 in the lanes and the confirmation):
+
+| PSDU | SNR | v1 | v2 | v2t12 |
+|---|---|---|---|---|
+| 20 B (150 trials) | 4 dB | 4.0 % | 0.7 % | 1.3 % |
+| | 3 dB | 20.7 % | 4.7 % | 1.3 % |
+| | 2 dB | 60 % | 24.7 % | 14 % |
+| | 1 dB | 94.7 % | 56.7 % | 38.7 % |
+| | 0 dB | 100 % | 90.7 % | 69.3 % |
+| 127 B (80 trials) | 4 dB | 11.3 % | 0 % | 0 % |
+| | 3 dB | 57.5 % | 1.2 % | 1.2 % |
+| | 2 dB | 98.8 % | 26.2 % | 17.5 % |
+| | 1 dB | 100 % | 61.3 % | 38.7 % |
+
+About **1.5 dB at 10 % PER on short frames and 2 dB on long ones**, more on long frames because version 1's symbol errors add up over the
+frame. Less than the 4 to 5 dB estimated under "M0 results": below 2 dB detection, not decoding, now loses most frames (with threshold 12 at
+2 dB, 92 % of the preambles reach the SFD and almost all of those decode).
+
+**Detection threshold.** On noise at the level of a 2 dB frame, 20 units: threshold 16 gives 0.4 candidates per unit, 14 gives 1.15, 12 gives
+1.45, 10 gives 1.55 (the cap is 16); no SFD at any of them. SFD found at 2 dB: 72, 87, 92, 90 %. The pre-detector does the filtering, so in
+the model 12 costs almost nothing; on the air, Wi-Fi and Bluetooth may pass the pre-detector more often. Version 1 alone gains little from
+it (its decisions are the limit), so the threshold changes together with version 2, after a live count of candidates per unit.
+
+**Precision of `z`.** Quantising `z` per 128-sample block to 8, 6 or 4 bits (shift from the block's peak) changes nothing at 2 and 3 dB
+(100 trials, same frames). That settles the RAM question for the port:
+
+* The decoder needs `z` of the whole unit once a frame runs into it, and a lane cannot know that in advance. `z` at int16 would be 16 KB per
+  lane, which does not fit next to the `u` slots.
+* Proposed: the lane slot holds `z` at int8 with a shift per 128-sample block (8 KB, the size of today's `u` slot) instead of `u`; the
+  lane's preamble search computes `u` block by block into a small scratch buffer (it needs 128 samples of look-back for the pre-detector);
+  the decoder computes the few `u` values it needs (confirmation, SFD state) from `z`. That breaks the bit-exactness with version 1's `u`
+  (`u` from rounded `z`), so the fixed-point model changes with it, and detection with `u` from int8 `z` has to be checked on the model
+  first. The quantisation test above changed only the decoder's input, not the lanes'.
+
+**Cost on the chip, estimated:** per symbol, 64 complex derotations (256-entry table) and 8 waveforms × 64 samples × 4 products, three
+times for early, on-time and late: about 6 200 multiply-adds, on the SIMD unit roughly 1 000 to 2 000 cycles. A unit holds about 62 symbols:
+under 125 000 cycles in a unit that is all frame. That is too much on top of today's 80 % if it ran in the commit step of one core, so either
+early/late is computed only every few symbols, or the decoder's symbols are split between the cores. To measure in M5's port.
+
+Next for M5: a fixed-point model of this decoder (integers throughout, as `sniff154.py`), with `z` at int8 in the lane slot and `u` derived
+from it; check detection on it; then the C port and `SN_DSPBENCH` on the chip; then the same frames over the air with both versions.
+
 ## Risks
 
 * **CPU**: the estimated sum reaches 111 % at its upper end. M2 settles it; the reductions are listed under "Cycle budget".
@@ -394,6 +463,7 @@ field reports the quietest block of the last unit only.
 * **Wi-Fi on the same frequencies** costs frames. Expected, and the same for any sniffer.
 * **Sensitivity**: Wi-Fi-class front end, at least 16 to 20 dB worse than a PlutoSDR on LoRa (README), and version 1 gives up about 6.5 dB against an ideal coherent receiver
   (M0 results), more than the 2 to 3 dB assumed at first. Fine on the desk, not for a building; version 2 matters more than planned.
+  Its model gains 1.5 to 2 dB (M5 model study), after which detection is the limit.
 
 ## Design review (2026-12-19): what was considered and rejected
 
