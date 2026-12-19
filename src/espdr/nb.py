@@ -324,6 +324,14 @@ def open_link(port):
     # chip into the ROM loader. pyserial opens with both asserted, which is harmless; close_port() releases them in
     # a safe order, also when the program exits without closing.
     ser = serial.Serial(port, 115200, timeout=0.05)
+    # Clear RTS at once (DTR stays asserted: no reset). If the process is then killed (Wireshark stops an extcap that
+    # way on Windows, and atexit does not run), Windows drops DTR with RTS already low and the chip keeps running.
+    # Measured on an ESP32-S3: a hard kill with RTS still asserted reset the chip and lost the RAM-loaded firmware,
+    # idle or streaming; with RTS cleared the firmware answered afterwards in both cases.
+    try:
+        ser.rts = False
+    except (OSError, ValueError, AttributeError):
+        pass
     atexit.register(close_port, ser)
     return Link(ser)
 

@@ -8,8 +8,12 @@ into **Wireshark**. One dev board and a USB cable; no 802.15.4 chip, no FPGA.
 ```sh
 python -m pip install -e .
 make -C firmware SNIFF154=1 BUILD=build-154        # ESP-IDF v5.5.5
-espdr-154 -c 20 --tap -w - | wireshark -k -i -     # channel 20, live
+espdr-154 extcap-install                           # once: the board becomes a capture interface in Wireshark
 ```
+
+Then in Wireshark pick **ESP32-S3 802.15.4 sniffer (Zigbee, Thread)**, set the channel with the gear icon, and press Start: frames
+appear live, decrypted if Wireshark has your network key. Tested on Windows with Wireshark 4.6; the extcap is written for Linux
+and macOS too.
 
 On a home Zigbee network (Home Assistant, ZHA) it received every data frame of 90 s with a good checksum, and Wireshark decodes the
 capture as Zigbee (and decrypts it with your network key). Receive only; Thread uses the same radio layer but has not been tested on a

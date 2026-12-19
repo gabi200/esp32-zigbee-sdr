@@ -8,7 +8,9 @@ pcap file that Wireshark reads, or lists them.
   espdr-154 -c 15 -w zigbee.pcap               channel 15 until Ctrl-C, into a pcap (IEEE 802.15.4 with FCS)
   espdr-154 -c 25 --seconds 60 --tap -w t.pcap  60 s, pcap with the TAP header (channel, RSSI, LQI per frame)
   espdr-154 -c 20                              list the frames on the terminal
-  espdr-154 -c 20 --tap -w - | wireshark -k -i -   live in Wireshark
+  espdr-154 --hop --seconds 64                 visit every channel, 1 s at a time, and say which ones carry frames
+  espdr-154 -c 20 --tap -w - | wireshark -k -i -   live in Wireshark from a shell (Linux, macOS)
+  espdr-154 extcap-install                     the board as a capture interface in Wireshark (any system; see docs/zigbee.md)
   espdr-154 dspbench                           time the on-chip DSP on a built-in test frame (no radio)
   espdr-154 selftest                           check the record parser and pcap writer (no hardware)
 
@@ -96,6 +98,29 @@ class RecordParser:
         return out
 
 
+CHIP_S = 0.5e-6             # one chip
+ALIAS_OFFSET_HZ = 400e3     # real senders are within about +-200 kHz of each other (802.15.4: +-40 ppm each)
+
+
+def carrier_offset_hz(frame):
+    """The frame's carrier offset from the angle of the decoder's phase reference P: u = z conj(z one chip earlier)
+    turns by 2 pi f Tc, and the symbol-0 template puts the ideal P at +90 degrees. Range +-1 MHz."""
+    import math
+    pr, pi = frame["p"]
+    if not (pr or pi):
+        return 0.0
+    th = math.atan2(pi, pr) - math.pi / 2
+    th = (th + math.pi) % (2 * math.pi) - math.pi
+    return th / (2 * math.pi * CHIP_S)
+
+
+def is_alias(frame):
+    """A frame of a strong network three channels (15 MHz) away: outside the 16 Msps band it folds back 1 MHz from
+    the channel centre, and a 1 MHz offset turns u by 180 degrees per chip, which the detector does not see. Its
+    carrier offset gives it away (near +-1 MHz). Measured: real frames -60 and +20 kHz, aliases +-935 .. 990 kHz."""
+    return abs(carrier_offset_hz(frame)) > ALIAS_OFFSET_HZ
+
+
 def power_db(power):
     """The record's power ((sum of |z|^2) >> 8 over 128 filter outputs) in dB: relative, not calibrated to dBm."""
     import math
@@ -168,15 +193,65 @@ def run_records(link, seconds, on_record, stop_flag=lambda: False):
             on_record(r)
 
 
+def retune(link, channel):
+    """Moves the radio to `channel` between runs (the firmware takes no commands but ESP_STOP during a run). The LO
+    command returns once the PLL has locked: about 22 ms. Returns the LO in Hz."""
+    _, lo = link.command(nb.ESP_SET_LO, int(round(channel_lo(channel))))
+    link.command(SN_SET_CHANNEL, channel)
+    return lo
+
+
 def configure(link, channel, gain, shift, thresh, floor, fixed=False):
     link.command(nb.ESP_SET_RATE, nb.ESP_RATE_16M)
     link.command(nb.ESP_SET_WIDTH, 20)
-    _, lo = link.command(nb.ESP_SET_LO, int(round(channel_lo(channel))))
     link.command(nb.ESP_SET_GAIN, gain)
-    link.command(SN_SET_CHANNEL, channel)
     link.command(SN_SET_SHIFT, shift | (SN_SHIFT_FIXED if fixed else 0))
     link.command(SN_SET_THRESH, thresh | floor << 8)
-    return lo
+    return retune(link, channel)
+
+
+ALL_CHANNELS = "11-26"
+
+
+def parse_channels(text):
+    """'11-26', '11,15,20,25', '15-20,25' -> the channels in the order given, each once."""
+    out = []
+    for part in str(text).replace(" ", "").split(","):
+        if not part:
+            continue
+        lo, dash, hi = part.partition("-")
+        try:
+            a, b = int(lo), int(hi if dash else lo)
+        except ValueError:
+            raise ValueError(f"bad channel list {text!r}: use for example 11-26 or 11,15,20,25") from None
+        if not (11 <= a <= 26 and 11 <= b <= 26) or b < a:
+            raise ValueError(f"bad channel range {part!r}: channels are 11 .. 26")
+        out += [c for c in range(a, b + 1) if c not in out]
+    if not out:
+        raise ValueError("empty channel list")
+    return out
+
+
+def hop_records(link, channels, dwell, on_record, stop_flag=lambda: False, on_dwell=lambda channel, t0: None):
+    """Listens on each channel in turn for `dwell` seconds until stop_flag(): retune, run, stop, next. A frame on
+    the air while the radio changes channel (about 50 ms per hop) is missed. The chip's sample counter starts again
+    with every run: on_dwell(channel, t0) gets the host time at the start of each run so the caller can restart its
+    Clock. Returns (status, value, skipped bytes) like run_records; a failed run ends the loop."""
+    skipped = 0
+    status = value = 0
+    k = 0
+    while not stop_flag():
+        ch = channels[k % len(channels)]
+        k += 1
+        if len(channels) > 1 or k == 1:
+            retune(link, ch)
+        on_dwell(ch, time.time())
+        end = time.monotonic() + dwell
+        status, value, sk = run_records(link, 0, on_record, stop_flag=lambda: stop_flag() or time.monotonic() >= end)
+        skipped += sk
+        if value:
+            break
+    return status, value, skipped
 
 
 def describe(frame, t):
@@ -185,6 +260,7 @@ def describe(frame, t):
     kind = {0: "beacon", 1: "data", 2: "ack", 3: "command"}.get(fc & 7, f"type {fc & 7}")
     return (f"{t:12.6f}  ch {frame['channel']}  {frame['length']:3d} B  {'FCS ok ' if frame['fcs_ok'] else 'FCS BAD'}  "
             f"{kind:7s}  seq {p[2] if len(p) > 2 else 0:3d}  LQI {frame['lqi']:3d}  {power_db(frame['power']):6.1f} dB"
+            f"  {carrier_offset_hz(frame) / 1e3:+5.0f} kHz"
             f"{'  saturated' if frame['saturated'] else ''}  {p.hex()}")
 
 
@@ -215,19 +291,26 @@ def report_run(link, status, value, skipped, counts, elapsed):
 
 
 def cmd_run(args):
+    channels = parse_channels(args.hop) if args.hop else [args.channel]     # bad arguments fail before loading
+    if args.hop and not 0.2 <= args.dwell <= 3600:
+        raise ValueError("--dwell must be 0.2 .. 3600 s")
     port = board.ensure(board.SN154, port=args.port, bridge=args.bridge_port,
                         load="never" if args.no_load else ("always" if args.reload else "auto"), native=args.native,
                         image=args.image, log=lambda m: print(m, file=sys.stderr))
     link = nb.open_link(port)
     if link.stat(nb.ESP_STAT_RADIO) != 0:
         raise nb.ProtocolError("radio initialisation failed on the ESP32-S3")
-    lo = configure(link, args.channel, args.gain, args.shift, args.thresh, args.floor, args.fixed_shift)
-    print(f"channel {args.channel} ({channel_centre(args.channel) / 1e6:.0f} MHz), LO {lo / 1e6:.3f} MHz", file=sys.stderr)
+    lo = configure(link, channels[0], args.gain, args.shift, args.thresh, args.floor, args.fixed_shift)
+    if args.hop:
+        print(f"hopping over channels {', '.join(map(str, channels))}, {args.dwell:g} s each", file=sys.stderr)
+    else:
+        print(f"channel {args.channel} ({channel_centre(args.channel) / 1e6:.0f} MHz), LO {lo / 1e6:.3f} MHz", file=sys.stderr)
     out = (sys.stdout.buffer if args.write == "-" else open(args.write, "wb")) if args.write else None
     pcap = Pcap(out, tap=args.tap) if out else None
     t0 = time.time()
     clock = Clock(t0)
-    counts = dict(frames=0, fcs_ok=0)
+    counts = dict(frames=0, fcs_ok=0, aliases=0)
+    per_channel = {ch: 0 for ch in channels}
 
     def on_record(r):
         if r["kind"] == "status":
@@ -237,8 +320,12 @@ def cmd_run(args):
             return
         if not r["fcs_ok"] and not args.bad_fcs:
             return
+        if not args.keep_aliases and is_alias(r):
+            counts["aliases"] += 1
+            return
         counts["frames"] += 1
         counts["fcs_ok"] += r["fcs_ok"]
+        per_channel[r["channel"]] = per_channel.get(r["channel"], 0) + 1
         t = clock(r["pair"])
         if pcap:
             pcap.write(t, r)
@@ -249,10 +336,28 @@ def cmd_run(args):
     signal.signal(signal.SIGINT, lambda *_: stop.__setitem__("flag", True))
     start = time.monotonic()
     try:
-        status, value, skipped = run_records(link, args.seconds, on_record, stop_flag=lambda: stop["flag"])
+        if args.hop:
+            def new_dwell(ch, t):
+                nonlocal clock
+                clock = Clock(t)
+            deadline = start + args.seconds if args.seconds else None
+            status, value, skipped = hop_records(
+                link, channels, args.dwell, on_record, on_dwell=new_dwell,
+                stop_flag=lambda: stop["flag"] or (deadline is not None and time.monotonic() >= deadline))
+        else:
+            status, value, skipped = run_records(link, args.seconds, on_record, stop_flag=lambda: stop["flag"])
     finally:
         if out and out is not sys.stdout.buffer:
             out.close()
+    if counts["aliases"]:
+        print(f"dropped {counts['aliases']} alias frames (a strong network three channels away, folded into this band; "
+              f"--keep-aliases keeps them)", file=sys.stderr)
+    if args.hop:
+        print("frames per channel: " + ", ".join(f"{ch}: {n}" for ch, n in sorted(per_channel.items())), file=sys.stderr)
+        busiest = max(per_channel.items(), key=lambda kv: kv[1])
+        if busiest[1]:
+            print(f"busiest: channel {busiest[0]} ({channel_centre(busiest[0]) / 1e6:.0f} MHz). The chip counters below "
+                  f"cover the last dwell only.", file=sys.stderr)
     return report_run(link, status, value, skipped, counts, time.monotonic() - start)
 
 
@@ -320,12 +425,21 @@ def build_parser():
     p = argparse.ArgumentParser(prog="espdr-154", description=__doc__.split("\n\n")[0],
                                 epilog=__doc__.split("\n\n", 1)[1], formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("-V", "--version", action="version", version=f"espdr-154 {__version__}")
-    p.add_argument("command", nargs="?", choices=("run", "dspbench", "selftest"), default="run")
+    p.add_argument("command", nargs="?", choices=("run", "dspbench", "selftest", "extcap-install", "extcap-uninstall"),
+                   default="run")
     p.add_argument("--selftest", action="store_true", help="same as the command selftest")
     p.add_argument("-c", "--channel", type=int, default=15, help="802.15.4 channel 11..26 (default 15)")
     p.add_argument("--seconds", type=int, default=0, help="run time, 0 = until Ctrl-C (default)")
     p.add_argument("-w", "--write", metavar="FILE", help="write the frames to a pcap file (- for standard output, e.g. "
                    "into wireshark -k -i -)")
+    p.add_argument("--hop", nargs="?", const=ALL_CHANNELS, metavar="CHANNELS",
+                   help="hop over channels instead of staying on -c: all of them (11-26) or a list such as 11,15,20,25 or "
+                        "15-20; frames keep their channel (pcap with --tap: wpan-tap.ch_num)")
+    p.add_argument("--dwell", type=float, default=1.0, metavar="SECONDS",
+                   help="with --hop: time on each channel (default 1; changing channel takes about 50 ms)")
+    p.add_argument("--keep-aliases", action="store_true",
+                   help="keep frames whose carrier is about 1 MHz off: copies of a strong network three channels away "
+                        "(dropped by default)")
     p.add_argument("--tap", action="store_true", help="pcap with the 802.15.4 TAP header (channel, RSS, LQI)")
     p.add_argument("--bad-fcs", action="store_true", help="keep frames whose FCS is wrong too")
     p.add_argument("-v", "--verbose", action="store_true", help="also print status records and, with -w, the frames")
@@ -337,6 +451,8 @@ def build_parser():
     dsp.add_argument("--fixed-shift", action="store_true", help="use --shift everywhere instead (no adaptation)")
     dsp.add_argument("--thresh", type=int, default=16, metavar="N", help="detection threshold N/32 of the window's magnitude (default 16)")
     dsp.add_argument("--floor", type=int, default=64, metavar="N", help="minimum window magnitude for a detection (default 64)")
+    p.add_argument("--extcap-dir", metavar="DIR", help="with extcap-install / extcap-uninstall: Wireshark's extcap folder "
+                   "(default: the personal one, as tshark -G folders reports it)")
     brd = p.add_argument_group("board")
     brd.add_argument("--port", metavar="DEVICE", help="the board's native USB port (default: find it)")
     brd.add_argument("--bridge-port", metavar="DEVICE", help="the board's USB-UART port, used to load the firmware")
@@ -351,6 +467,14 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     if args.command == "selftest" or args.selftest:
         return selftest()
+    if args.command in ("extcap-install", "extcap-uninstall"):
+        from . import extcap154
+        try:
+            (extcap154.install if args.command == "extcap-install" else extcap154.uninstall)(args.extcap_dir)
+        except OSError as e:
+            print(f"espdr-154: {e}", file=sys.stderr)
+            return 1
+        return 0
     try:
         return cmd_dspbench(args) if args.command == "dspbench" else cmd_run(args)
     except (board.BoardError, nb.ProtocolError, ValueError) as e:
